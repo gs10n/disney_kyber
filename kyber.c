@@ -1,38 +1,5 @@
 #include "kyber.h"
 
-// Adapted from gs10n/flipperzero-firmware 8cbca0c, lfrfid_cli.c.
-// RF/32 bi-phase at 125 kHz. A zero has two short runs, a one has one long run.
-// Each H is included in the following P. The detector stretches high pulses
-// and shortens low pulses, so use separate thresholds for the two polarities.
-static bool kyber_biphase(const EM4305RxSample* samples, size_t count, uint8_t* bits) {
-    size_t n = 0;
-    bool half = false;
-    for(size_t i = 0; i + 1 < count && n < 53; i += 2) {
-        if(!samples[i].level || samples[i + 1].level) return false;
-        uint32_t high = samples[i].duration;
-        uint32_t period = samples[i + 1].duration;
-        if(high < 100 || high > 410 || period <= high || period > 560) return false;
-        uint32_t low = period - high;
-        if(low > 300) return false;
-
-        const bool long_run[2] = {high > 250, low > 128};
-        uint32_t nominal = 128U * (2U + long_run[0] + long_run[1]);
-        if(period < nominal - 48 || period > nominal + 48) return false;
-
-        for(size_t j = 0; j < 2 && n < 53; j++) {
-            if(long_run[j]) {
-                if(half) return false;
-                bits[n++] = 1;
-            } else {
-                half = !half;
-                if(!half) bits[n++] = 0;
-            }
-        }
-    }
-
-    return n == 53;
-}
-
 // RF/64 Manchester at 125 kHz. The first rising edge occurs in the middle
 // of the first zero of the OK preamble. Its preceding low is part of the
 // turnaround interval, so only its level is known.
@@ -102,8 +69,7 @@ bool kyber_decode(const EM4305RxCapture* rx, uint32_t* word) {
     for(size_t start = 0; start < 8 && start < count; start++) {
         uint8_t bits[53];
         const EM4305RxSample* samples = &rx->samples[start];
-        if((kyber_biphase(samples, count - start, bits) && kyber_validate(bits, word)) ||
-           (kyber_manchester(samples, count - start, bits) && kyber_validate(bits, word))) {
+        if(kyber_manchester(samples, count - start, bits) && kyber_validate(bits, word)) {
             return true;
         }
     }
