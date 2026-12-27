@@ -1,239 +1,118 @@
 #include <furi.h>
-#include <furi_hal.h>
 #include <gui/gui.h>
-#include <gui/modules/submenu.h>
-#include <gui/view.h>
+#include <gui/elements.h>
 #include <gui/view_dispatcher.h>
+#include <stdio.h>
+#include "kyber.h"
 
-#define EM4305_WORDS 16
-#define PROFILE_COUNT 12
-
-typedef enum {
-    DisneyKyberViewMain,
-    DisneyKyberViewSelect,
-} DisneyKyberView;
-
-typedef struct {
-    const char* name;
-    uint32_t words[EM4305_WORDS];
-} DisneyKyberProfile;
-
-typedef struct {
-    Gui* gui;
-    ViewDispatcher* view_dispatcher;
-    View* main_view;
-    Submenu* select_menu;
-
-    uint32_t current_words[EM4305_WORDS];
-    uint8_t selected_profile;
-    uint8_t word_offset;
-    DisneyKyberView current_view;
-    char status_line[48];
-} DisneyKyberApp;
-
-static const DisneyKyberProfile disney_kyber_profiles[PROFILE_COUNT] = {
-    {.name = "Luke Skywalker"},
-    {.name = "Luminara Unduli"},
-    {.name = "Plo Koon"},
-    {.name = "Ben Solo"},
-    {.name = "Mace Windu"},
-    {.name = "General Grievous"},
-    {.name = "Rey Skywalker"},
-    {.name = "Krin Dagbard"},
-    {.name = "Grand Inquisitor"},
-    {.name = "Maul"},
-    {.name = "Asajj Ventress"},
-    {.name = "Darth Sidious"},
+enum {
+    KyberView = 0,
+    KyberRescan = 1,
+    KyberStop = 2,
 };
 
-static bool disney_kyber_read_words(uint32_t out_words[EM4305_WORDS]) {
-    furi_check(out_words);
+typedef struct {
+    View* view;
+    FuriThread* worker;
+} KyberApp;
 
-    /*
-       Hook this function up to the EM4305 helpers from flipperzero-firmware.
-       The app flow is ready; only the low-level read transport should be swapped
-       for the concrete firmware API calls.
-    */
-    return false;
+typedef struct {
+    bool ready;
+    uint32_t word;
+} KyberModel;
+
+static int32_t kyber_scan(void* context) {
+    KyberApp* app = context;
+    EM4305RxCapture* rx = malloc(sizeof(EM4305RxCapture));
+    while(!(furi_thread_flags_get() & KyberStop)) {
+        em4305_read_capture(9, rx);
+        if(furi_thread_flags_get() & KyberStop) break;
+
+        uint32_t word;
+        if(!kyber_decode(rx, &word)) continue;
+        with_view_model(
+            app->view,
+            KyberModel * model,
+            {
+                model->word = word;
+                model->ready = true;
+            },
+            true);
+
+        uint32_t flags =
+            furi_thread_flags_wait(KyberRescan | KyberStop, FuriFlagWaitAny, FuriWaitForever);
+        if(flags & KyberStop) break;
+    }
+    free(rx);
+    return 0;
 }
 
-static bool disney_kyber_write_words(const uint32_t in_words[EM4305_WORDS]) {
-    furi_check(in_words);
-
-    /*
-       Hook this function up to the EM4305 helpers from flipperzero-firmware.
-       This wrapper is called from the main scene's Write action.
-    */
-    return false;
-}
-
-static void disney_kyber_set_status(DisneyKyberApp* app, const char* text) {
-    strlcpy(app->status_line, text, sizeof(app->status_line));
-}
-
-static void disney_kyber_switch_view(DisneyKyberApp* app, DisneyKyberView view) {
-    app->current_view = view;
-    view_dispatcher_switch_to_view(app->view_dispatcher, view);
-}
-
-static void disney_kyber_main_draw(Canvas* canvas, void* context) {
-    DisneyKyberApp* app = context;
-
+static void kyber_draw(Canvas* canvas, void* context) {
+    const KyberModel* model = context;
     canvas_clear(canvas);
-    canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str(canvas, 2, 10, "Disney Kyber");
-
     canvas_set_font(canvas, FontSecondary);
-    canvas_draw_str(canvas, 2, 19, "L:Read  OK:Select  R:Write");
-    canvas_draw_str(canvas, 2, 27, "U/D:Scroll 16 words");
-    canvas_draw_str(canvas, 2, 35, app->status_line);
-
-    char line[32];
-    snprintf(line, sizeof(line), "Profile: %s", disney_kyber_profiles[app->selected_profile].name);
-    canvas_draw_str(canvas, 2, 43, line);
-
-    for(uint8_t row = 0; row < 3; row++) {
-        uint8_t idx = app->word_offset + row;
-        if(idx >= EM4305_WORDS) break;
-
-        snprintf(line, sizeof(line), "%02u: %08lX", idx, app->current_words[idx]);
-        canvas_draw_str(canvas, 2, 51 + (row * 7), line);
-    }
-}
-
-static void disney_kyber_on_read(DisneyKyberApp* app) {
-    if(disney_kyber_read_words(app->current_words)) {
-        disney_kyber_set_status(app, "Read successful");
-        app->word_offset = 0;
+    canvas_draw_str_aligned(canvas, 64, 7, AlignCenter, AlignCenter, "Disney Kyber");
+    canvas_set_font(canvas, FontPrimary);
+    const char* title = model->ready ? kyber_name(model->word) : "Scanning...";
+    canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignCenter, title);
+    canvas_set_font(canvas, FontSecondary);
+    if(model->ready) {
+        char line[24];
+        snprintf(line, sizeof(line), "Word 9: %08lX", (unsigned long)model->word);
+        canvas_draw_str_aligned(canvas, 64, 39, AlignCenter, AlignCenter, line);
+        elements_button_center(canvas, "Rescan");
     } else {
-        disney_kyber_set_status(app, "Read failed");
+        canvas_draw_str_aligned(
+            canvas, 64, 39, AlignCenter, AlignCenter, "Hold crystal against back");
+        canvas_draw_str_aligned(canvas, 64, 56, AlignCenter, AlignCenter, "Back to cancel");
     }
-    view_dispatcher_send_custom_event(app->view_dispatcher, 0);
 }
 
-static void disney_kyber_on_write(DisneyKyberApp* app) {
-    if(disney_kyber_write_words(disney_kyber_profiles[app->selected_profile].words)) {
-        disney_kyber_set_status(app, "Write successful");
-    } else {
-        disney_kyber_set_status(app, "Write failed");
-    }
-    view_dispatcher_send_custom_event(app->view_dispatcher, 0);
-}
-
-static bool disney_kyber_main_input(InputEvent* event, void* context) {
-    DisneyKyberApp* app = context;
-
-    if(event->type != InputTypeShort) return false;
-
-    if(event->key == InputKeyLeft) {
-        disney_kyber_on_read(app);
-        return true;
-    }
-
-    if(event->key == InputKeyOk) {
-        disney_kyber_switch_view(app, DisneyKyberViewSelect);
-        return true;
-    }
-
-    if(event->key == InputKeyRight) {
-        disney_kyber_on_write(app);
-        return true;
-    }
-
-    if(event->key == InputKeyUp) {
-        if(app->word_offset > 0) app->word_offset--;
-        view_dispatcher_send_custom_event(app->view_dispatcher, 0);
-        return true;
-    }
-
-    if(event->key == InputKeyDown) {
-        if(app->word_offset < (EM4305_WORDS - 3)) app->word_offset++;
-        view_dispatcher_send_custom_event(app->view_dispatcher, 0);
-        return true;
-    }
-
-    return false;
-}
-
-static void disney_kyber_profile_select_cb(void* context, uint32_t index) {
-    DisneyKyberApp* app = context;
-    app->selected_profile = index;
-    disney_kyber_set_status(app, "Profile selected");
-    disney_kyber_switch_view(app, DisneyKyberViewMain);
-}
-
-static bool disney_kyber_custom_event_cb(void* context, uint32_t event) {
-    UNUSED(context);
-    UNUSED(event);
+static bool kyber_input(InputEvent* event, void* context) {
+    KyberApp* app = context;
+    if(event->type != InputTypeShort || event->key != InputKeyOk) return false;
+    bool rescan = false;
+    with_view_model(
+        app->view,
+        KyberModel * model,
+        {
+            rescan = model->ready;
+            model->ready = false;
+        },
+        rescan);
+    if(rescan) furi_thread_flags_set(furi_thread_get_id(app->worker), KyberRescan);
     return true;
 }
 
-static bool disney_kyber_back_event_cb(void* context) {
-    DisneyKyberApp* app = context;
-
-    if(app->current_view == DisneyKyberViewSelect) {
-        disney_kyber_switch_view(app, DisneyKyberViewMain);
-        return true;
-    }
-
-    return false;
+static uint32_t kyber_back(void* context) {
+    KyberApp* app = context;
+    furi_thread_flags_set(furi_thread_get_id(app->worker), KyberStop);
+    return VIEW_NONE;
 }
 
-static DisneyKyberApp* disney_kyber_app_alloc(void) {
-    DisneyKyberApp* app = malloc(sizeof(DisneyKyberApp));
+int32_t disney_kyber_app(void* context) {
+    UNUSED(context);
+    Gui* gui = furi_record_open(RECORD_GUI);
+    ViewDispatcher* dispatcher = view_dispatcher_alloc();
+    KyberApp app = {.view = view_alloc()};
+    app.worker = furi_thread_alloc_ex("KyberScan", 2048, kyber_scan, &app);
+    view_allocate_model(app.view, ViewModelTypeLocking, sizeof(KyberModel));
+    view_set_context(app.view, &app);
+    view_set_draw_callback(app.view, kyber_draw);
+    view_set_input_callback(app.view, kyber_input);
+    view_set_previous_callback(app.view, kyber_back);
+    view_dispatcher_add_view(dispatcher, KyberView, app.view);
+    view_dispatcher_attach_to_gui(dispatcher, gui, ViewDispatcherTypeFullscreen);
+    view_dispatcher_switch_to_view(dispatcher, KyberView);
+    furi_thread_start(app.worker);
+    view_dispatcher_run(dispatcher);
 
-    app->gui = furi_record_open(RECORD_GUI);
-    app->view_dispatcher = view_dispatcher_alloc();
-    app->main_view = view_alloc();
-    app->select_menu = submenu_alloc();
-
-    view_set_context(app->main_view, app);
-    view_set_draw_callback(app->main_view, disney_kyber_main_draw);
-    view_set_input_callback(app->main_view, disney_kyber_main_input);
-
-    for(uint32_t i = 0; i < PROFILE_COUNT; i++) {
-        submenu_add_item(app->select_menu, disney_kyber_profiles[i].name, i, disney_kyber_profile_select_cb, app);
-    }
-
-    view_dispatcher_set_event_callback_context(app->view_dispatcher, app);
-    view_dispatcher_set_custom_event_callback(app->view_dispatcher, disney_kyber_custom_event_cb);
-    view_dispatcher_set_navigation_event_callback(app->view_dispatcher, disney_kyber_back_event_cb);
-
-    view_dispatcher_add_view(app->view_dispatcher, DisneyKyberViewMain, app->main_view);
-    view_dispatcher_add_view(
-        app->view_dispatcher,
-        DisneyKyberViewSelect,
-        submenu_get_view(app->select_menu));
-
-    view_dispatcher_attach_to_gui(app->view_dispatcher, app->gui, ViewDispatcherTypeFullscreen);
-
-    memset(app->current_words, 0, sizeof(app->current_words));
-    app->selected_profile = 0;
-    app->word_offset = 0;
-    app->current_view = DisneyKyberViewMain;
-    disney_kyber_set_status(app, "Ready");
-
-    return app;
-}
-
-static void disney_kyber_app_free(DisneyKyberApp* app) {
-    view_dispatcher_remove_view(app->view_dispatcher, DisneyKyberViewMain);
-    view_dispatcher_remove_view(app->view_dispatcher, DisneyKyberViewSelect);
-
-    submenu_free(app->select_menu);
-    view_free(app->main_view);
-    view_dispatcher_free(app->view_dispatcher);
+    // The firmware finishes any in-flight capture before releasing the RFID hardware.
+    furi_thread_join(app.worker);
+    furi_thread_free(app.worker);
+    view_dispatcher_remove_view(dispatcher, KyberView);
+    view_free(app.view);
+    view_dispatcher_free(dispatcher);
     furi_record_close(RECORD_GUI);
-    free(app);
-}
-
-int32_t disney_kyber_app(void* p) {
-    UNUSED(p);
-
-    DisneyKyberApp* app = disney_kyber_app_alloc();
-    disney_kyber_switch_view(app, DisneyKyberViewMain);
-    view_dispatcher_run(app->view_dispatcher);
-    disney_kyber_app_free(app);
-
     return 0;
 }

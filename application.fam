@@ -3,6 +3,7 @@ App(
     name="Disney Kyber",
     apptype=FlipperAppType.EXTERNAL,
     entry_point="disney_kyber_app",
+    sources=["disney_kyber.c", "kyber.c"],
     requires=["gui"],
     stack_size=2 * 1024,
     fap_category="RFID",
